@@ -927,6 +927,28 @@ async function publishToSession(cli: any, sessionID: string, part: any): Promise
   }
 }
 
+// Toast + mensaje en el chat principal (noReply). Así el usuario ve progreso
+// del swarm detached sin depender solo de toasts efímeros — y es menos
+// probable que cierre OpenCode matando el job sin darse cuenta.
+async function reportSwarmProgress(
+  cli: any,
+  sessionID: string,
+  message: string,
+  opts?: {
+    variant?: "info" | "success" | "warning" | "error"
+    duration?: number
+  },
+): Promise<void> {
+  const variant = opts?.variant ?? "info"
+  const duration = opts?.duration ?? 5000
+  await cli.tui
+    .showToast({
+      body: { title: "code-review-free", message, variant, duration },
+    })
+    .catch(() => {})
+  await publishToSession(cli, sessionID, tp(`_code-review-free:_ ${message}`))
+}
+
 // ── Plugin ─────────────────────────────────────────────────────
 export const PreferFree: Plugin = async ({ client, $ }) => {
   // Fail a stuck/rate-limited session over to the next free candidate in the
@@ -1060,7 +1082,8 @@ export const PreferFree: Plugin = async ({ client, $ }) => {
   //   2. Set output.parts to a neutral "swarm started, coming soon" preamble
   //      so the LLM has nothing interesting to act on.
   //   3. Fire the heavy work as a detached Promise (fire-and-forget).
-  //   4. Post progress via client.tui.showToast (toasts don't block the TUI).
+  //   4. Post progress via reportSwarmProgress (toast + noReply message in
+  //      the parent session) so the user sees the detached swarm working.
   //   5. When done, deliver the consolidated review as a new message in the
   //      session using client.session.prompt with noReply:true — this
   //      inserts visible text without triggering another LLM turn.
@@ -1117,8 +1140,9 @@ export const PreferFree: Plugin = async ({ client, $ }) => {
     // encourages the model to just acknowledge and stop.
     setCommandParts(output, tp(
       `🔄 **code-review-free** — PR #${parsed.pr}${parsed.repo ? ` (${parsed.repo})` : ""}\n` +
-      `Swarm iniciado en background. Vas a ver toasts de progreso y cuando` +
-      ` termine el review consolidado aparece acá mismo.\n` +
+      `Swarm iniciado en background. El progreso se va a ir escribiendo acá en el chat` +
+      ` (también hay toasts). Cuando termine, el review consolidado aparece abajo.\n` +
+      `⚠️ **No cierres OpenCode** hasta que termine — matar el proceso mata el swarm.\n` +
       `_(este mensaje no necesita respuesta — podés seguir trabajando)_`,
     ))
 
@@ -1128,22 +1152,21 @@ export const PreferFree: Plugin = async ({ client, $ }) => {
       const sessionID = input.sessionID
       try {
         // ── Etapa 1: fetch diff ──
-        await cli.tui.showToast({ body: {
-          title: "code-review-free",
-          message: `Tirando diff del PR #${parsed.pr}${parsed.repo ? ` (${parsed.repo})` : ""}…`,
-          variant: "info",
-          duration: 4000,
-        } }).catch(() => {})
+        await reportSwarmProgress(
+          cli,
+          sessionID,
+          `Tirando diff del PR #${parsed.pr}${parsed.repo ? ` (${parsed.repo})` : ""}…`,
+          { duration: 4000 },
+        )
 
         const pr = await fetchPr(shell, parsed.pr, parsed.repo)
         if (!pr.diff) {
-          await cli.tui.showToast({ body: {
-            title: "code-review-free",
-            message: `❌ No pude sacar el diff del PR #${parsed.pr}. ¿gh auth y PR existe?`,
-            variant: "error",
-            duration: 8000,
-          } }).catch(() => {})
-          await publishToSession(cli, sessionID, tp(`❌ No pude sacar el diff del PR #${parsed.pr}. ¿gh está autenticado y el PR existe?`))
+          await reportSwarmProgress(
+            cli,
+            sessionID,
+            `❌ No pude sacar el diff del PR #${parsed.pr}. ¿gh está autenticado y el PR existe?`,
+            { variant: "error", duration: 8000 },
+          )
           return
         }
 
@@ -1154,6 +1177,13 @@ export const PreferFree: Plugin = async ({ client, $ }) => {
           diff = diff.slice(0, MAX_DIFF_CHARS)
           truncatedNote = `\n\n>[diff recortado a ${MAX_DIFF_CHARS} chars (${pr.diff.length} reales)]\n\n`
         }
+
+        await reportSwarmProgress(
+          cli,
+          sessionID,
+          `Diff listo (${(pr.diff.length / 1000).toFixed(1)}k chars${truncatedNote ? ", truncado" : ""}): **${pr.title}**`,
+          { duration: 4000 },
+        )
 
         // ── Etapa 2: build ranked pool + initial 3 models ──
         let runtime = cachedRuntimeModels.size
@@ -1183,24 +1213,23 @@ export const PreferFree: Plugin = async ({ client, $ }) => {
           const hint = runtime.size
             ? "Ningún modelo free del catálogo está registrado en OpenCode."
             : "No pude leer el registro de modelos de OpenCode (SDK + `opencode models` fallaron)."
-          await cli.tui.showToast({ body: {
-            title: "code-review-free",
-            message: `❌ ${hint}`,
-            variant: "error",
-            duration: 8000,
-          } }).catch(() => {})
-          await publishToSession(cli, sessionID, tp(`❌ No encontré modelos free para code review. ${hint}`))
+          await reportSwarmProgress(
+            cli,
+            sessionID,
+            `❌ No encontré modelos free para code review. ${hint}`,
+            { variant: "error", duration: 8000 },
+          )
           return
         }
 
         const reviewPrompt = buildReviewPrompt(pr, diff, truncatedNote)
 
-        await cli.tui.showToast({ body: {
-          title: "code-review-free",
-          message: `Swarm ${models.length} modelos · max ${REVIEW_MAX_ROUNDS} rondas: ${models.map(shortName).join(", ")}…`,
-          variant: "info",
-          duration: 6000,
-        } }).catch(() => {})
+        await reportSwarmProgress(
+          cli,
+          sessionID,
+          `Swarm ${models.length} modelos · max ${REVIEW_MAX_ROUNDS} rondas: ${models.map(shortName).join(", ")}`,
+          { duration: 6000 },
+        )
 
         cli.app.log({ body: {
           service: "prefer-free",
@@ -1214,12 +1243,12 @@ export const PreferFree: Plugin = async ({ client, $ }) => {
         let lastResults: ReviewResult[] = []
         let roundIndex = 0
         for (; roundIndex < REVIEW_MAX_ROUNDS; roundIndex++) {
-          await cli.tui.showToast({ body: {
-            title: "code-review-free",
-            message: `Ronda ${roundIndex + 1}/${REVIEW_MAX_ROUNDS} — ${models.length} modelos en paralelo…`,
-            variant: "info",
-            duration: 5000,
-          } }).catch(() => {})
+          await reportSwarmProgress(
+            cli,
+            sessionID,
+            `Ronda ${roundIndex + 1}/${REVIEW_MAX_ROUNDS} — ${models.length} modelos en paralelo…`,
+            { duration: 5000 },
+          )
 
           const debateHeader =
             roundIndex === 0
@@ -1244,25 +1273,30 @@ export const PreferFree: Plugin = async ({ client, $ }) => {
           if (failed.length && budget > 0) {
             const slots: number[] = []
             const jobs: Promise<ReviewResult>[] = []
+            const replNames: string[] = []
             for (const i of failed) {
               if (budget <= 0) break
               const repl = nextUnused()
               if (!repl) break
               budget--
               slots.push(i)
+              replNames.push(shortName(repl))
               const peerContext = roundIndex === 0 ? undefined : buildPeerContext(roundIndex, roundResults, i)
               const prompt = reviewPrompt + debateHeader + (peerContext ? "\n" + peerContext : "")
               jobs.push(runReviewer(cli, sessionID, repl, prompt, wantsBash))
             }
             if (jobs.length) {
-              await cli.tui.showToast({ body: {
-                title: "code-review-free",
-                message: `↻ ${jobs.length} reviewer(s) cayeron — probando free alternativo…`,
-                variant: "info",
-                duration: 5000,
-              } }).catch(() => {})
+              await reportSwarmProgress(
+                cli,
+                sessionID,
+                `↻ ${jobs.length} reviewer(s) cayeron — probando: ${replNames.join(", ")}`,
+                { duration: 5000 },
+              )
               const repls = await Promise.all(jobs)
-              slots.forEach((slot, k) => { roundResults[slot] = repls[k] })
+              slots.forEach((slot, k) => {
+                roundResults[slot] = repls[k]
+                models[slot] = repls[k].model
+              })
             }
           }
 
@@ -1279,20 +1313,41 @@ export const PreferFree: Plugin = async ({ client, $ }) => {
             }
           }
           lastResults = roundResults
-          if (!changedSignificantly) break
+
+          const roundSummary = lastResults
+            .map((r, i) => `${i + 1}. ${shortName(r.model)} — ${formatReviewerStatus(r)}`)
+            .join("; ")
+          await reportSwarmProgress(
+            cli,
+            sessionID,
+            `Ronda ${roundIndex + 1} lista — ${roundSummary}`,
+            { duration: 5000 },
+          )
+
+          if (!changedSignificantly) {
+            if (roundIndex > 0) {
+              await reportSwarmProgress(
+                cli,
+                sessionID,
+                `Debate convergió en ronda ${roundIndex + 1} — short-circuit`,
+                { duration: 4000 },
+              )
+            }
+            break
+          }
         }
 
         // ── Etapa 4: consolidación ──
         const anyComplete = lastResults.some((r) => r.ok)
         const anyUsable = lastResults.some(hasUsableReview)
-        await cli.tui.showToast({ body: {
-          title: "code-review-free",
-          message: anyUsable
+        await reportSwarmProgress(
+          cli,
+          sessionID,
+          anyUsable
             ? `Consolidando review (${lastResults.filter(hasUsableReview).length} opiniones${anyComplete ? "" : ", todas parciales"})…`
             : `Todos los reviewers fallaron — no hay nada que consolidar`,
-          variant: anyUsable ? "info" : "warning",
-          duration: 5000,
-        } }).catch(() => {})
+          { variant: anyUsable ? "info" : "warning", duration: 5000 },
+        )
 
         const merger =
           lastResults.find((r) => r.ok)?.model ??
@@ -1331,24 +1386,30 @@ export const PreferFree: Plugin = async ({ client, $ }) => {
             writeFileSync(tmpPath, finalText)
             await shell`gh pr comment ${parsed.pr} ${repoArgs} --body-file ${tmpPath}`.quiet()
             try { await shell`rm -f ${tmpPath}`.quiet() } catch {}
-            await cli.tui.showToast({ body: {
-              title: "code-review-free",
-              message: `✅ Review posteado en PR #${parsed.pr}`,
-              variant: "success",
-              duration: 6000,
-            } }).catch(() => {})
+            await reportSwarmProgress(
+              cli,
+              sessionID,
+              `✅ Review posteado en PR #${parsed.pr}`,
+              { variant: "success", duration: 6000 },
+            )
           } catch (e: any) {
-            await cli.tui.showToast({ body: {
-              title: "code-review-free",
-              message: `❌ No pude postear el comentario: ${e?.message ?? e}`,
-              variant: "error",
-              duration: 8000,
-            } }).catch(() => {})
+            await reportSwarmProgress(
+              cli,
+              sessionID,
+              `❌ No pude postear el comentario: ${e?.message ?? e}`,
+              { variant: "error", duration: 8000 },
+            )
           }
         }
 
         // Publish the review text in the session (visible to user) via
         // noReply to avoid triggering another LLM turn.
+        await reportSwarmProgress(
+          cli,
+          sessionID,
+          `✅ Listo en ${elapsedS}s — review consolidado abajo`,
+          { variant: "success", duration: 6000 },
+        )
         await publishToSession(cli, sessionID, tp(finalText))
 
         cli.app.log({ body: {
@@ -1358,13 +1419,12 @@ export const PreferFree: Plugin = async ({ client, $ }) => {
         } }).catch(() => {})
       } catch (e: any) {
         try {
-          await cli.tui.showToast({ body: {
-            title: "code-review-free",
-            message: `❌ Error inesperado: ${e?.message ?? e}`,
-            variant: "error",
-            duration: 10000,
-          } }).catch(() => {})
-          await publishToSession(cli, input.sessionID, tp(`❌ code-review-free falló: ${e?.message ?? e}`))
+          await reportSwarmProgress(
+            cli,
+            input.sessionID,
+            `❌ Error inesperado: ${e?.message ?? e}`,
+            { variant: "error", duration: 10000 },
+          )
         } catch {}
       }
     }).catch(() => {})
