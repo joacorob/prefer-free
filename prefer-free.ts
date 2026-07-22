@@ -191,9 +191,9 @@ const FREE_EQUIVALENTS: Record<string, string[]> = {
   ],
   "opencode-go/deepseek-v4-pro": [
     "nvidia/deepseek-ai/deepseek-v4-pro",
-    "nvidia/llama-3.1-nemotron-ultra-253b-v1",
-    "nvidia/nemotron-3-super-120b-a12b",
-    "nvidia/llama-3.3-nemotron-super-49b-v1.5",
+    "nvidia/nvidia/llama-3.1-nemotron-ultra-253b-v1",
+    "nvidia/nvidia/nemotron-3-super-120b-a12b",
+    "nvidia/nvidia/llama-3.3-nemotron-super-49b-v1.5",
     "nvidia/meta/llama-3.3-70b-instruct",
   ],
   "opencode-go/glm-5.2": [
