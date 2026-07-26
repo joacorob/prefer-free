@@ -474,12 +474,17 @@ const PREFERRED_REVIEW_MODELS: string[] = [
 // Endpoints that return HTTP 410 (AI_APICallError: Gone) still show as
 // registered, so dead ones must be dropped here by hand. Dropped 2026-07-13:
 // `nvidia/qwen/qwen3-coder-480b-a35b-instruct` (NIM returned Gone).
+// Orden: modelos livianos y de streaming confiable PRIMERO. Los pesados
+// (deepseek-v4-pro, qwen3.5-397b) son los que MÁS se cuelgan mid-stream en el
+// free tier (ver .prefer-free-log: pro/ultra/120b dominan los "cuelgue silencioso"),
+// así que arrancan como fallback, no como titulares. Los 3 primeros abarcan
+// familias distintas (deepseek, z-ai, meta) para diversidad del swarm.
 const PREFERRED_REVIEW_MODELS_NIM: string[] = [
-  "nvidia/deepseek-ai/deepseek-v4-pro",
-  "nvidia/z-ai/glm-5.2",
-  "nvidia/qwen/qwen3.5-397b-a17b",
   "nvidia/deepseek-ai/deepseek-v4-flash",
+  "nvidia/z-ai/glm-5.2",
   "nvidia/meta/llama-3.3-70b-instruct",
+  "nvidia/deepseek-ai/deepseek-v4-pro",
+  "nvidia/qwen/qwen3.5-397b-a17b",
 ]
 
 const OTHER_REVIEW_FREE: string[] = [
@@ -491,17 +496,31 @@ const OTHER_REVIEW_FREE: string[] = [
   "nvidia/meta/llama-3.3-70b-instruct",
 ]
 
-const REVIEW_TIMEOUT_MS = 5 * 60 * 1000 // cada modelo tiene 5 min para terminar (por ronda)
+// Lee un entero de env; si falta o es inválido (< min) usa el default.
+const envInt = (name: string, def: number, min = 0): number => {
+  const n = parseInt(process.env[name] || "", 10)
+  return Number.isFinite(n) && n >= min ? n : def
+}
+
+// Techo duro por reviewer y por ronda. Antes eran 5 min fijos: como el free tier
+// de NIM se cuelga a mitad de stream (silent hang), el reviewer esperaba los 5
+// min completos antes de rescatar el parcial. Bajado a 3 min (alineado con el
+// watchdog global de 180s: un modelo mudo >180s ya se da por muerto) y hecho
+// overridable con REVIEW_TIMEOUT_MS=<ms>.
+const REVIEW_TIMEOUT_MS = envInt("REVIEW_TIMEOUT_MS", 180_000, 10_000)
+// Detección de stall: si el texto del assistant deja de crecer por este tiempo
+// (habiendo ya emitido algo), damos el review por colgado, abortamos y rescatamos
+// el parcial en vez de quemar el REVIEW_TIMEOUT_MS entero. REVIEW_STALL_MS=0 la
+// desactiva (cae al timeout duro). Ver pollReviewSession.
+const REVIEW_STALL_MS = envInt("REVIEW_STALL_MS", 90_000, 0)
 const REVIEW_POLL_MS = 2_500
 // Rondas de debate entre reviewers antes de consolidar. Con modelos free (Zen)
 // una sola ronda es lo más confiable: las rondas extra duplican el riesgo de
 // timeout (cada modelo tiene REVIEW_TIMEOUT_MS por ronda) y rara vez convergen
-// distinto. Se puede subir con REVIEW_MAX_ROUNDS=N en el entorno.
-const REVIEW_MAX_ROUNDS = (() => {
-  const n = parseInt(process.env.REVIEW_MAX_ROUNDS || "1", 10)
-  // NaN → 1 (env no numérico); Math.max → floor at 1 (env negativo o 0).
-  return Math.max(1, Number.isFinite(n) ? n : 1)
-})()
+// distinto. Se puede subir con REVIEW_MAX_ROUNDS=N en el entorno. Igual, si una
+// ronda no deja ningún review COMPLETO, el debate se corta antes (no hay con qué
+// debatir: ver "Debate short-circuit" abajo).
+const REVIEW_MAX_ROUNDS = Math.max(1, envInt("REVIEW_MAX_ROUNDS", 1, 0))
 const REVIEW_FALLBACK_BUDGET = 6 // reemplazos por timeout/error en todo el run antes de rendirse
 
 type ReviewResult = {
@@ -631,6 +650,56 @@ async function fetchPr(
   }
 }
 
+// Poll de una sub-session de review hasta que llegue a idle/error, se agote el
+// timeout duro, o se detecte STALL. Stall = el texto del assistant dejó de crecer
+// por stallMs HABIENDO ya emitido algo. La condición "habiendo ya emitido algo"
+// es deliberada: si esta versión de opencode no refleja el stream en vivo en
+// session.messages() (el largo se queda en 0 hasta idle), sawText nunca se activa
+// y degradamos limpio al timeout duro en vez de matar reviews sanos por error.
+// Un modelo que se cuelga ANTES del primer token cae igual al timeout duro.
+async function pollReviewSession(
+  client: any,
+  sid: string,
+  timeoutMs: number,
+  stallMs: number,
+): Promise<{ lastStatus: string; statusErrored: boolean; stalled: boolean }> {
+  const assistantLen = async (prev: number): Promise<number> => {
+    try {
+      const r: any = await client.session.messages({ path: { id: sid } })
+      const ms: any[] = r?.data ?? (Array.isArray(r) ? r : [])
+      for (let i = ms.length - 1; i >= 0; i--) {
+        if (ms[i]?.info?.role === "assistant") {
+          let n = 0
+          for (const p of ms[i].parts ?? []) if (p?.type === "text" && p.text) n += p.text.length
+          return n
+        }
+      }
+    } catch {}
+    return prev
+  }
+  const deadline = Date.now() + timeoutMs
+  let lastStatus = "busy"
+  let statusErrored = false
+  let stalled = false
+  let lastLen = 0
+  let sawText = false
+  let lastGrowth = Date.now()
+  while (Date.now() < deadline) {
+    await sleep(REVIEW_POLL_MS)
+    const st: any = await client.session.status({ path: { id: sid } })
+    lastStatus = (st?.data?.type ?? st?.data?.status ?? st?.status) ?? lastStatus
+    if (lastStatus === "idle") break
+    if (lastStatus === "error") { statusErrored = true; break }
+    if (stallMs > 0) {
+      const now = Date.now()
+      const len = await assistantLen(lastLen)
+      if (len > lastLen) { lastLen = len; lastGrowth = now; if (len > 0) sawText = true }
+      if (sawText && now - lastGrowth >= stallMs) { stalled = true; break }
+    }
+  }
+  return { lastStatus, statusErrored, stalled }
+}
+
 // Corre 1 modelo free contra el mismo prompt en una sub-session hija. Devuelve
 // el texto final del assistant (mass result) o el error. Nunca toca estado
 // global del PreferFree. `peerContext` (si hay) es lo que dijeron los otros
@@ -693,19 +762,11 @@ async function runReviewer(
       },
     })
 
-    // Poll status hasta idle o timeout. Sin usar el event bus para no pisar
-    // el handler global del PreferFree; cheap & robust.
-    const deadline = Date.now() + REVIEW_TIMEOUT_MS
-    let lastStatus = "busy"
-    let statusErrored = false
-    while (Date.now() < deadline) {
-      await sleep(REVIEW_POLL_MS)
-      const st: any = await client.session.status({ path: { id: sid } })
-      const status = st?.data?.type ?? st?.data?.status ?? st?.status
-      lastStatus = status ?? lastStatus
-      if (lastStatus === "idle") break
-      if (lastStatus === "error") { statusErrored = true; break }
-    }
+    // Poll status hasta idle / error / timeout / stall. Sin usar el event bus
+    // para no pisar el handler global del PreferFree; cheap & robust.
+    const { lastStatus, statusErrored, stalled } = await pollReviewSession(
+      client, sid, REVIEW_TIMEOUT_MS, REVIEW_STALL_MS,
+    )
     if (lastStatus !== "idle") {
       // No llegó a idle (timeout o error): abortamos, pero igual leemos los
       // mensajes — el modelo puede haber escrito un review parcial antes de
@@ -734,7 +795,7 @@ async function runReviewer(
           ok: false,
           partial: true,
           text: clean,
-          error: statusErrored ? "error-partial" : "timeout-partial",
+          error: statusErrored ? "error-partial" : stalled ? "stall-partial" : "timeout-partial",
           elapsed: Date.now() - startedAt,
         }
       }
@@ -742,7 +803,7 @@ async function runReviewer(
         model: modelRef,
         ok: false,
         text: "",
-        error: statusErrored ? "error" : "timeout",
+        error: statusErrored ? "error" : stalled ? "stall" : "timeout",
         elapsed: Date.now() - startedAt,
       }
     }
@@ -811,15 +872,7 @@ async function mergeReviews(
         parts: [{ type: "text", text: prompt }],
       },
     })
-    const deadline = Date.now() + REVIEW_TIMEOUT_MS
-    let status = "busy"
-    while (Date.now() < deadline) {
-      await sleep(REVIEW_POLL_MS)
-      const st: any = await client.session.status({ path: { id: sid } })
-      status = st?.data?.type ?? st?.data?.status ?? status
-      if (status === "idle") break
-      if (status === "error") break
-    }
+    await pollReviewSession(client, sid, REVIEW_TIMEOUT_MS, REVIEW_STALL_MS)
     await client.session.abort({ path: { id: sid } }).catch(() => {})
     const msgsRes: any = await client.session.messages({ path: { id: sid } })
     const msgs: any[] = msgsRes?.data ?? (Array.isArray(msgsRes) ? msgsRes : [])
@@ -1167,7 +1220,10 @@ export const PreferFree: Plugin = async ({ client, $ }) => {
           return
         }
 
-        const MAX_DIFF_CHARS = 60_000
+        // 40k (~10-13k tokens) balancea cobertura vs. velocidad: prompts más
+        // chicos = first-token más rápido y menos stalls en el free tier NIM.
+        // Overridable con REVIEW_MAX_DIFF_CHARS=<chars>.
+        const MAX_DIFF_CHARS = envInt("REVIEW_MAX_DIFF_CHARS", 40_000, 1_000)
         let diff = pr.diff
         let truncatedNote = ""
         if (diff.length > MAX_DIFF_CHARS) {
@@ -1320,6 +1376,23 @@ export const PreferFree: Plugin = async ({ client, $ }) => {
             `Ronda ${roundIndex + 1} lista — ${roundSummary}`,
             { duration: 5000 },
           )
+
+          // Debate short-circuit: si NINGÚN reviewer entregó un review COMPLETO
+          // en esta ronda (todos parciales/timeout/stall/error), no hay con qué
+          // debatir — otra ronda solo re-quema el timeout con los mismos parciales.
+          // Cortamos y consolidamos lo que haya. (Caso PR #394: 3 parciales × 2
+          // rondas = ~600s tirados; ahora corta después de la 1ra.)
+          if (!lastResults.some((r) => r.ok)) {
+            if (roundIndex + 1 < REVIEW_MAX_ROUNDS) {
+              await reportSwarmProgress(
+                cli,
+                sessionID,
+                `Sin reviews completos en ronda ${roundIndex + 1} — nada que debatir, consolido los parciales`,
+                { variant: "warning", duration: 4000 },
+              )
+            }
+            break
+          }
 
           if (!changedSignificantly) {
             if (roundIndex > 0) {
