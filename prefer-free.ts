@@ -283,6 +283,13 @@ function rt(id: string): SessionRt {
   return s
 }
 
+// IDs de sub-sesiones de /code-review-free (title "review:*"). Las maneja
+// runReviewer/mergeReviews con su propio timeout + stall, así que el watchdog y
+// el event handler global NO deben hacerles failover (ver guard en failover()):
+// hacerlo dejaba sub-sesiones huérfanas que se re-prompteaban con otro modelo en
+// background, quemando el free tier long after el review "terminó".
+const reviewSessions = new Set<string>()
+
 // Computed once per session in the config hook; read by the event/watchdog hooks
 // which don't receive config. Persists for the plugin's lifetime in-process.
 let cachedAllFree = new Set<string>()
@@ -744,13 +751,15 @@ async function runReviewer(
   const fullPrompt = peerContext
     ? prompt + "\n\n" + peerContext
     : prompt
+  let sid: string | undefined
   try {
     const { providerID, modelID } = splitModel(modelRef)
     const created: any = await client.session.create({
       body: { parentID: parentSessionID, title: `review:${shortName(modelRef)}` },
     })
-    const sid: string = created?.data?.id ?? created?.id
+    sid = created?.data?.id ?? created?.id
     if (!sid) throw new Error("session.create devolvió sin id")
+    reviewSessions.add(sid) // excluir del watchdog/failover global
 
     await client.session.promptAsync({
       path: { id: sid },
@@ -821,6 +830,8 @@ async function runReviewer(
       error: e?.message ?? String(e),
       elapsed: Date.now() - startedAt,
     }
+  } finally {
+    if (sid) reviewSessions.delete(sid)
   }
 }
 
@@ -857,12 +868,14 @@ async function mergeReviews(
     summaries,
   ].join("\n")
 
+  let sid: string | undefined
   try {
     const { providerID, modelID } = splitModel(mergerModel)
     const created: any = await client.session.create({
       body: { parentID: sessionID, title: "review:consolidador" },
     })
-    const sid = created?.data?.id ?? created?.id
+    sid = created?.data?.id ?? created?.id
+    if (sid) reviewSessions.add(sid) // excluir del watchdog/failover global
     await client.session.promptAsync({
       path: { id: sid },
       body: {
@@ -888,6 +901,8 @@ async function mergeReviews(
     return text.trim() || "(el consolidador no devolvió texto)"
   } catch {
     return summaries || "(sin reviews para consolidar)"
+  } finally {
+    if (sid) reviewSessions.delete(sid)
   }
 }
 
@@ -1004,6 +1019,10 @@ export const PreferFree: Plugin = async ({ client, $ }) => {
   // Fail a stuck/rate-limited session over to the next free candidate in the
   // same chain: abort → revert to last user turn → re-prompt with a new model.
   const failover = async (sessionID: string, reason: string) => {
+    // Sub-sesiones de /code-review-free: las maneja runReviewer/mergeReviews con
+    // su propio timeout + stall. No las tocamos acá (watchdog ni event handler) —
+    // si no, quedaban huérfanas re-prompteándose con otro modelo en background.
+    if (reviewSessions.has(sessionID)) return
     const s = rt(sessionID)
     const now = Date.now()
     if (s.failingOver || now < s.cooldownUntil) return
