@@ -60,8 +60,8 @@ A built-in command that reviews a GitHub PR using **3 free models** debating wit
 
 ### How it works
 
-1. **Fetches the diff** via `gh pr diff` (+ metadata via `gh pr view --json`). Diffs over 60k chars are truncated.
-2. **Picks 3 free models** — prefers GLM-5.2, Kimi K2.6, DeepSeek V4-Pro on NVIDIA NIM; falls back to Qwen3 Coder 480B, Qwen3.5 397B, Zen free models, etc. Reuses the same `cachedAllFree` set that `/prefer-free` maintains, **intersected with models registered in the OpenCode runtime** (so a models.dev-only ID like a missing Zen free never gets prompted).
+1. **Fetches the diff** via `gh pr diff` (+ metadata via `gh pr view --json`). Diffs over 40k chars are truncated (override with `REVIEW_MAX_DIFF_CHARS`).
+2. **Picks 3 free models** — on NVIDIA NIM it **leads with the lighter, reliably-streaming trio** (DeepSeek V4-Flash, GLM-5.2, Llama-3.3-70B — three distinct families for swarm diversity); the heavier models (DeepSeek V4-Pro, Qwen3.5 397B), which stall mid-stream the most on the free tier, are kept as fallback. Falls back further to Zen free models, etc. Reuses the same `cachedAllFree` set that `/prefer-free` maintains, **intersected with models registered in the OpenCode runtime** (so a models.dev-only ID like a missing Zen free never gets prompted).
 3. **Debate — max 3 rounds**:
    - **Round 1:** the 3 models run **in parallel** (3 sub-sessions, `agent: explore`, read-only tools) on the same diff.
    - **Rounds 2 / 3:** each reviewer receives what **all** reviewers said in the previous round (with its own slot marked `→ VOS`), and is asked to defend, accept, or adjust. Returns its updated review.
@@ -71,7 +71,7 @@ A built-in command that reviews a GitHub PR using **3 free models** debating wit
 
 **Progress in the main chat:** while the detached swarm runs, milestones are written into the parent session (via `session.prompt` + `noReply: true`) *and* shown as toasts — fetch diff, models chosen, each debate round + per-reviewer status, fallbacks, consolidation, done. That way you can see it's still working without relying on ephemeral toasts alone.
 
-Each reviewer has a 5-minute timeout per round; if a model hangs or rate-limits, that sub-session is aborted and the reviewer reports a failure (the other two continue). **On failure, the slot is retried with the next free model from the ranked pool** (NIM / other Zen free models), up to 6 replacements per run — so one stuck model doesn't sink the whole review. If *every* reviewer times out, the run ends early with a warning instead of a consolidated review, and you're told to retry later (the free tier is often loaded). The header of the output shows which models were used, how many rounds ran, and total elapsed time.
+Each reviewer has a **3-minute hard timeout** per round (`REVIEW_TIMEOUT_MS`), plus **stall detection**: the free NIM tier tends to hang mid-stream (the model emits a partial review, then goes silent), so once a reviewer's output stops growing for 90s (`REVIEW_STALL_MS`) the sub-session is aborted early and its partial text is rescued — instead of burning the full timeout on a dead stream. On failure/stall the slot is retried with the next free model from the ranked pool (NIM / other Zen free models), up to 6 replacements per run — so one stuck model doesn't sink the whole review. **Debate short-circuit:** if a round yields no *complete* review (all partial/stall/timeout), the debate stops — there's nothing to debate against, so it consolidates the partials rather than re-burning another round. If *every* reviewer fails, the run ends early with a warning and tells you to retry later (the free tier is often loaded). The header shows which models ran, how many rounds, per-reviewer status (`✓ 42s` / `⏱ parcial (stall-partial, 91s)` / `✗`), and total elapsed time.
 
 > **⚠️ Don't quit OpenCode while the swarm is running.** The swarm runs as a background job detached from the command hook. Progress lines in the chat are the signal that it's still alive — closing the TUI window (process stays alive) is fine; the consolidated review is published back into the session and persists. But fully quitting/killing OpenCode mid-run kills that background job, and the result is never written. To make the review survive any crash or accidental quit, use `--post`: it writes the consolidated review to GitHub as a PR comment, which lives independently of your local session.
 
@@ -82,6 +82,19 @@ Each reviewer has a 5-minute timeout per round; if a model hangs or rate-limits,
 ```
 
 Picks 3 free models, fetches the diff, runs up to 3 rounds of debate, consolidates, posts the review as a PR comment, and shows it in the TUI.
+
+### Tuning (env vars)
+
+All optional — sensible defaults tuned for the free NIM tier. Set them in the environment OpenCode runs under (e.g. `~/.zshenv`).
+
+| Var | Default | What it does |
+| --- | --- | --- |
+| `REVIEW_TIMEOUT_MS` | `180000` (3 min) | Hard per-reviewer, per-round timeout. Aligned with the global hang watchdog (180s). |
+| `REVIEW_STALL_MS` | `90000` (90 s) | Abort a reviewer early once its output **stops growing** for this long (after it has emitted *something*). `0` disables stall detection → falls back to the hard timeout. Degrades safely: if this OpenCode build doesn't expose in-progress stream text, stall never fires and the hard timeout still applies. |
+| `REVIEW_MAX_ROUNDS` | `1` | Debate rounds. `1` is most reliable on free models; higher values also short-circuit as soon as a round yields no complete review. |
+| `REVIEW_MAX_DIFF_CHARS` | `40000` | Diff truncation cap. Smaller = faster first token, fewer stalls; larger = more coverage on big PRs. |
+
+> **Why these defaults changed (2026-07):** on a 100k-char PR every reviewer used to hit the old 5-min timeout and the run took ~900s of mostly-dead waiting, because a stalled NIM stream was indistinguishable from a slow one. Stall detection + the 3-min cap + the debate short-circuit turn that into ~90s per stalled reviewer with the partial rescued. See the diagnosis in [`.prefer-free-log`](#files-it-creates).
 
 ## Install
 
